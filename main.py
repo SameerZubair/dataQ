@@ -1,81 +1,5 @@
 import streamlit as st
-from google.cloud import bigquery
-import google.generativeai as genai
-
-# --- Configuration ---
-# Use Streamlit's secrets management
-try:
-    GOOGLE_PROJECT_ID = st.secrets["google_cloud"]["project_id"]
-    genai.configure(api_key=st.secrets["google_api_key"])
-except (KeyError, FileNotFoundError):
-    st.error("Secrets not found. Please add them to your .streamlit/secrets.toml file.")
-    st.info("""
-    Example `secrets.toml`:
-    ```toml
-    google_api_key = "your-google-api-key"
-
-    [google_cloud]
-    project_id = "your-google-cloud-project-id"
-    ```
-    """)
-    st.stop()
-
-
-# --- Generative AI Model ---
-model = genai.GenerativeModel('gemini-1.5-flash')
-
-# --- BigQuery Client ---
-# This will use the credentials configured in your environment.
-try:
-    bq_client = bigquery.Client(project=GOOGLE_PROJECT_ID)
-except Exception as e:
-    st.error(f"Could not connect to BigQuery. Please check your credentials. Error: {e}")
-    st.stop()
-
-
-def get_bigquery_schema(table_id):
-    """Gets the schema of a BigQuery table."""
-    try:
-        table = bq_client.get_table(table_id)
-        schema = "Table Schema:\n"
-        for column in table.schema:
-            schema += f"- {column.name}: {column.field_type}\n"
-        return schema
-    except Exception as e:
-        return f"Error getting schema for table {table_id}: {e}"
-
-
-def generate_sql_query(question, schema):
-    """Generates a SQL query from a natural language question using a generative model."""
-    prompt = f"""
-    You are a BigQuery expert. Given the following table schema, write a SQL query to answer the user's question.
-
-    Schema:
-    {schema}
-
-    Question: {question}
-
-    SQL Query:
-    """
-    try:
-        response = model.generate_content(prompt)
-        # Extract the SQL query from the response. This might need adjustment
-        # based on the model's output format.
-        sql_query = response.text.strip().replace("`", "").replace("sql", "")
-        return sql_query
-    except Exception as e:
-        return f"Error generating SQL query: {e}"
-
-
-def run_bigquery_query(sql_query):
-    """Runs a SQL query on BigQuery and returns the results."""
-    try:
-        query_job = bq_client.query(sql_query)
-        results = query_job.to_dataframe()
-        return results
-    except Exception as e:
-        return f"Error running query on BigQuery: {e}"
-
+from agent import get_bigquery_schema, generate_sql_query, run_bigquery_query
 
 # --- Streamlit App ---
 st.title("BigQuery Data Discovery Chatbot")
@@ -93,7 +17,12 @@ if "messages" not in st.session_state:
 # Display chat messages from history
 for message in st.session_state.messages:
     with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+        if "sql" in message and message["sql"]:
+            st.code(message["sql"], language="sql")
+        if "data" in message and not message["data"].empty:
+            st.dataframe(message["data"])
+        else:
+            st.markdown(message["content"])
 
 # Accept user input
 if prompt := st.chat_input("Ask a question about the BigQuery table:"):
@@ -124,14 +53,10 @@ if prompt := st.chat_input("Ask a question about the BigQuery table:"):
         results = run_bigquery_query(sql_query)
 
         # 4. Display results
-        full_response += f"**Generated SQL Query:**\n```sql\n{sql_query}\n```\n\n"
+        st.code(sql_query, language="sql")
         if isinstance(results, str) and "Error" in results:
-            full_response += f"**Error:**\n{results}"
+            st.error(results)
+            st.session_state.messages.append({"role": "assistant", "content": results, "sql": sql_query, "data": None})
         else:
-            full_response += "**Query Results:**\n"
-            message_placeholder.markdown(full_response)
             st.dataframe(results)
-
-
-        message_placeholder.markdown(full_response)
-    st.session_state.messages.append({"role": "assistant", "content": full_response})
+            st.session_state.messages.append({"role": "assistant", "content": None, "sql": sql_query, "data": results})
