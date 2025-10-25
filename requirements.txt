@@ -1,1 +1,3 @@
-simpy
+streamlit
+google-generativeai
+google-cloud-bigquery

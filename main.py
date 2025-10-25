@@ -1,105 +1,137 @@
-import simpy
-import random
-from simulation import Node, Link, Packet
+import streamlit as st
+from google.cloud import bigquery
+import google.generativeai as genai
 
-class SimulationStats:
-    def __init__(self):
-        self.packets_sent = 0
-        self.packets_received = 0
-        self.total_latency = 0
-        self.latencies = []
+# --- Configuration ---
+# Use Streamlit's secrets management
+try:
+    GOOGLE_PROJECT_ID = st.secrets["google_cloud"]["project_id"]
+    genai.configure(api_key=st.secrets["google_api_key"])
+except (KeyError, FileNotFoundError):
+    st.error("Secrets not found. Please add them to your .streamlit/secrets.toml file.")
+    st.info("""
+    Example `secrets.toml`:
+    ```toml
+    google_api_key = "your-google-api-key"
 
-    def record_sent(self):
-        self.packets_sent += 1
-
-    def record_received(self, packet, now):
-        self.packets_received += 1
-        latency = now - packet.creation_time
-        self.total_latency += latency
-        self.latencies.append(latency)
-        print(f"{now:.2f}: Packet {packet.id} received at {packet.destination}. Path: {' -> '.join(packet.path)}. Latency: {latency:.2f}s")
-
-
-    def print_summary(self):
-        print("\n--- Simulation Summary ---")
-        print(f"Packets Sent: {self.packets_sent}")
-        print(f"Packets Received: {self.packets_received}")
-        packet_loss = (self.packets_sent - self.packets_received) / self.packets_sent if self.packets_sent > 0 else 0
-        print(f"Packet Loss: {packet_loss:.2%}")
-        avg_latency = self.total_latency / self.packets_received if self.packets_received > 0 else 0
-        print(f"Average Latency: {avg_latency:.2f}s")
-        if self.latencies:
-            print(f"Min Latency: {min(self.latencies):.2f}s")
-            print(f"Max Latency: {max(self.latencies):.2f}s")
-        print("--------------------------\n")
+    [google_cloud]
+    project_id = "your-google-cloud-project-id"
+    ```
+    """)
+    st.stop()
 
 
-def main():
-    """Sets up and runs the network simulation."""
-    env = simpy.Environment()
-    stats = SimulationStats()
+# --- Generative AI Model ---
+model = genai.GenerativeModel('gemini-1.5-flash')
 
-    # Create nodes
-    node_a = Node(env, "A", stats)
-    node_b = Node(env, "B", stats)
-    node_c = Node(env, "C", stats)
-    node_d = Node(env, "D", stats)
-
-    # Create links and connect nodes
-    link_ab = Link(env, node_a, node_b)
-    link_bc = Link(env, node_b, node_c)
-    link_ad = Link(env, node_a, node_d)
-    link_dc = Link(env, node_d, node_c)
-    node_a.add_link(link_ab, node_b)
-    node_b.add_link(link_ab, node_a)
-    node_b.add_link(link_bc, node_c)
-    node_c.add_link(link_bc, node_b)
-    node_a.add_link(link_ad, node_d)
-    node_d.add_link(link_ad, node_a)
-    node_d.add_link(link_dc, node_c)
-    node_c.add_link(link_dc, node_d)
+# --- BigQuery Client ---
+# This will use the credentials configured in your environment.
+try:
+    bq_client = bigquery.Client(project=GOOGLE_PROJECT_ID)
+except Exception as e:
+    st.error(f"Could not connect to BigQuery. Please check your credentials. Error: {e}")
+    st.stop()
 
 
-    # Add routes
-    node_a.add_route("C", "B") # Initial route
-    node_b.add_route("C", "C")
-    node_d.add_route("C", "C")
+def get_bigquery_schema(table_id):
+    """Gets the schema of a BigQuery table."""
+    try:
+        table = bq_client.get_table(table_id)
+        schema = "Table Schema:\n"
+        for column in table.schema:
+            schema += f"- {column.name}: {column.field_type}\n"
+        return schema
+    except Exception as e:
+        return f"Error getting schema for table {table_id}: {e}"
 
-    # Simulation process
-    def traffic_generator(env, start_node, dest_node_name, interval=0.5):
-        """Generates packets with a given interval."""
-        packet_id = 0
-        while True:
-            yield env.timeout(random.expovariate(1.0 / interval))
-            packet_id += 1
-            packet = Packet(packet_id, start_node.name, dest_node_name, env.now)
-            stats.record_sent()
-            print(f"{env.now:.2f}: Generating packet {packet.id} at {start_node.name}")
-            start_node.send_packet(packet, start_node.routing_table[dest_node_name])
 
-    env.process(traffic_generator(env, node_a, "C"))
+def generate_sql_query(question, schema):
+    """Generates a SQL query from a natural language question using a generative model."""
+    prompt = f"""
+    You are a BigQuery expert. Given the following table schema, write a SQL query to answer the user's question.
 
-    def disruption(env, link, time):
-        """Causes a link to fail at a specific time."""
-        yield env.timeout(time)
-        link.fail()
+    Schema:
+    {schema}
 
-    def monitor_and_reconfigure(env, link_to_monitor, node_to_reconfigure):
-        """Monitors a link and reconfigures a node if the link fails."""
-        while True:
-            yield env.timeout(1) # Check every 1 second
-            if link_to_monitor.failed:
-                print(f"{env.now:.2f}: Monitor detected link failure. Reconfiguring route at {node_to_reconfigure.name}.")
-                node_to_reconfigure.add_route("C", "D") # Reroute through D
-                break # Stop monitoring after reconfiguration
+    Question: {question}
 
-    env.process(disruption(env, link_bc, 2))
-    env.process(monitor_and_reconfigure(env, link_bc, node_a))
+    SQL Query:
+    """
+    try:
+        response = model.generate_content(prompt)
+        # Extract the SQL query from the response. This might need adjustment
+        # based on the model's output format.
+        sql_query = response.text.strip().replace("`", "").replace("sql", "")
+        return sql_query
+    except Exception as e:
+        return f"Error generating SQL query: {e}"
 
-    print("--- Network Simulation Starting ---")
-    env.run(until=5)
-    print("--- Network Simulation Finished ---")
-    stats.print_summary()
 
-if __name__ == "__main__":
-    main()
+def run_bigquery_query(sql_query):
+    """Runs a SQL query on BigQuery and returns the results."""
+    try:
+        query_job = bq_client.query(sql_query)
+        results = query_job.to_dataframe()
+        return results
+    except Exception as e:
+        return f"Error running query on BigQuery: {e}"
+
+
+# --- Streamlit App ---
+st.title("BigQuery Data Discovery Chatbot")
+
+# Sidebar for BigQuery table selection
+st.sidebar.header("BigQuery Table")
+table_id = st.sidebar.text_input(
+    "Enter BigQuery Table ID (e.g., project.dataset.table):",
+    "bigquery-public-data.samples.shakespeare"
+)
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+# Display chat messages from history
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+# Accept user input
+if prompt := st.chat_input("Ask a question about the BigQuery table:"):
+    # Add user message to chat history
+    st.session_state.messages.append({"role": "user", "content": prompt})
+    # Display user message in chat message container
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    # --- Agent Logic ---
+    with st.chat_message("assistant"):
+        message_placeholder = st.empty()
+        full_response = ""
+
+        # 1. Get BigQuery table schema
+        schema = get_bigquery_schema(table_id)
+        if "Error" in schema:
+            st.error(schema)
+            st.stop()
+
+        # 2. Generate SQL query
+        sql_query = generate_sql_query(prompt, schema)
+        if "Error" in sql_query:
+            st.error(sql_query)
+            st.stop()
+
+        # 3. Run query on BigQuery
+        results = run_bigquery_query(sql_query)
+
+        # 4. Display results
+        full_response += f"**Generated SQL Query:**\n```sql\n{sql_query}\n```\n\n"
+        if isinstance(results, str) and "Error" in results:
+            full_response += f"**Error:**\n{results}"
+        else:
+            full_response += "**Query Results:**\n"
+            message_placeholder.markdown(full_response)
+            st.dataframe(results)
+
+
+        message_placeholder.markdown(full_response)
+    st.session_state.messages.append({"role": "assistant", "content": full_response})
