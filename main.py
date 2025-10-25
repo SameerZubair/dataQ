@@ -1,105 +1,57 @@
-import simpy
-import random
-from simulation import Node, Link, Packet
+from flask import Flask, request
+import os
+import gitlab
 
-class SimulationStats:
-    def __init__(self):
-        self.packets_sent = 0
-        self.packets_received = 0
-        self.total_latency = 0
-        self.latencies = []
+app = Flask(__name__)
 
-    def record_sent(self):
-        self.packets_sent += 1
+# GitLab configuration
+GITLAB_URL = os.environ.get('GITLAB_URL')
+GITLAB_TOKEN = os.environ.get('GITLAB_TOKEN')
 
-    def record_received(self, packet, now):
-        self.packets_received += 1
-        latency = now - packet.creation_time
-        self.total_latency += latency
-        self.latencies.append(latency)
-        print(f"{now:.2f}: Packet {packet.id} received at {packet.destination}. Path: {' -> '.join(packet.path)}. Latency: {latency:.2f}s")
+# Secret token to verify webhook requests
+WEBHOOK_SECRET = os.environ.get('WEBHOOK_SECRET')
 
+gl = gitlab.Gitlab(GITLAB_URL, private_token=GITLAB_TOKEN)
 
-    def print_summary(self):
-        print("\n--- Simulation Summary ---")
-        print(f"Packets Sent: {self.packets_sent}")
-        print(f"Packets Received: {self.packets_received}")
-        packet_loss = (self.packets_sent - self.packets_received) / self.packets_sent if self.packets_sent > 0 else 0
-        print(f"Packet Loss: {packet_loss:.2%}")
-        avg_latency = self.total_latency / self.packets_received if self.packets_received > 0 else 0
-        print(f"Average Latency: {avg_latency:.2f}s")
-        if self.latencies:
-            print(f"Min Latency: {min(self.latencies):.2f}s")
-            print(f"Max Latency: {max(self.latencies):.2f}s")
-        print("--------------------------\n")
+@app.route('/webhook', methods=['POST'])
+def webhook():
+    """Receives and processes GitLab merge request webhooks."""
+    # Verify the webhook secret token
+    if request.headers.get('X-Gitlab-Token') != WEBHOOK_SECRET:
+        return 'Unauthorized', 401
 
+    if request.is_json:
+        data = request.get_json()
+        print("Received webhook data:")
+        print(data)
 
-def main():
-    """Sets up and runs the network simulation."""
-    env = simpy.Environment()
-    stats = SimulationStats()
+        if data.get('object_kind') == 'merge_request':
+            process_merge_request(data)
 
-    # Create nodes
-    node_a = Node(env, "A", stats)
-    node_b = Node(env, "B", stats)
-    node_c = Node(env, "C", stats)
-    node_d = Node(env, "D", stats)
+        return 'Webhook received', 200
+    else:
+        return 'Unsupported Media Type', 415
 
-    # Create links and connect nodes
-    link_ab = Link(env, node_a, node_b)
-    link_bc = Link(env, node_b, node_c)
-    link_ad = Link(env, node_a, node_d)
-    link_dc = Link(env, node_d, node_c)
-    node_a.add_link(link_ab, node_b)
-    node_b.add_link(link_ab, node_a)
-    node_b.add_link(link_bc, node_c)
-    node_c.add_link(link_bc, node_b)
-    node_a.add_link(link_ad, node_d)
-    node_d.add_link(link_ad, node_a)
-    node_d.add_link(link_dc, node_c)
-    node_c.add_link(link_dc, node_d)
+def process_merge_request(data):
+    """Processes a merge request event."""
+    project_id = data['project']['id']
+    mr_iid = data['object_attributes']['iid']
+    title = data['object_attributes']['title']
 
+    project = gl.projects.get(project_id)
+    mr = project.mergerequests.get(mr_iid)
 
-    # Add routes
-    node_a.add_route("C", "B") # Initial route
-    node_b.add_route("C", "C")
-    node_d.add_route("C", "C")
+    if '[AUTO-APPROVE]' in title:
+        print(f"Approving merge request {mr_iid} in project {project_id}")
+        mr.approve()
+    elif '[AUTO-REJECT]' in title:
+        print(f"Rejecting merge request {mr_iid} in project {project_id}")
+        # Note: GitLab API doesn't have a direct "reject" button.
+        # Closing the MR is a common way to signify rejection.
+        mr.state_event = 'close'
+        mr.save()
+    else:
+        print(f"No action rule met for merge request {mr_iid} in project {project_id}")
 
-    # Simulation process
-    def traffic_generator(env, start_node, dest_node_name, interval=0.5):
-        """Generates packets with a given interval."""
-        packet_id = 0
-        while True:
-            yield env.timeout(random.expovariate(1.0 / interval))
-            packet_id += 1
-            packet = Packet(packet_id, start_node.name, dest_node_name, env.now)
-            stats.record_sent()
-            print(f"{env.now:.2f}: Generating packet {packet.id} at {start_node.name}")
-            start_node.send_packet(packet, start_node.routing_table[dest_node_name])
-
-    env.process(traffic_generator(env, node_a, "C"))
-
-    def disruption(env, link, time):
-        """Causes a link to fail at a specific time."""
-        yield env.timeout(time)
-        link.fail()
-
-    def monitor_and_reconfigure(env, link_to_monitor, node_to_reconfigure):
-        """Monitors a link and reconfigures a node if the link fails."""
-        while True:
-            yield env.timeout(1) # Check every 1 second
-            if link_to_monitor.failed:
-                print(f"{env.now:.2f}: Monitor detected link failure. Reconfiguring route at {node_to_reconfigure.name}.")
-                node_to_reconfigure.add_route("C", "D") # Reroute through D
-                break # Stop monitoring after reconfiguration
-
-    env.process(disruption(env, link_bc, 2))
-    env.process(monitor_and_reconfigure(env, link_bc, node_a))
-
-    print("--- Network Simulation Starting ---")
-    env.run(until=5)
-    print("--- Network Simulation Finished ---")
-    stats.print_summary()
-
-if __name__ == "__main__":
-    main()
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=5000)
