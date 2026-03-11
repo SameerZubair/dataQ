@@ -1,105 +1,129 @@
-import simpy
-import random
-from simulation import Node, Link, Packet
+import streamlit as st
+import smbus2
+import bme280
+import serial
+from pms5003 import PMS5003
+from w1thermsensor import W1ThermSensor
 
-class SimulationStats:
-    def __init__(self):
-        self.packets_sent = 0
-        self.packets_received = 0
-        self.total_latency = 0
-        self.latencies = []
+st.set_page_config(page_title="Sensor Dashboard", layout="wide")
+st.title("Sensor Readings Dashboard")
 
-    def record_sent(self):
-        self.packets_sent += 1
+st.markdown("This dashboard displays readings from BME280, PMS5003, and DS18B20 sensors.")
 
-    def record_received(self, packet, now):
-        self.packets_received += 1
-        latency = now - packet.creation_time
-        self.total_latency += latency
-        self.latencies.append(latency)
-        print(f"{now:.2f}: Packet {packet.id} received at {packet.destination}. Path: {' -> '.join(packet.path)}. Latency: {latency:.2f}s")
+# BME280 setup
+port = 1
+address = 0x76 # Adafruit BME280 address. Other BME280s may be 0x76
+try:
+    bus = smbus2.SMBus(port)
+    calibration_params = bme280.load_calibration_params(bus, address)
+    bme280_available = True
+except Exception as e:
+    bme280_available = False
+    bme_error = e
 
+def get_bme280_data():
+    if not bme280_available:
+        return None
+    try:
+        data = bme280.sample(bus, address, calibration_params)
+        return {
+            "temperature": data.temperature,
+            "pressure": data.pressure,
+            "humidity": data.humidity
+        }
+    except Exception as e:
+        return None
 
-    def print_summary(self):
-        print("\n--- Simulation Summary ---")
-        print(f"Packets Sent: {self.packets_sent}")
-        print(f"Packets Received: {self.packets_received}")
-        packet_loss = (self.packets_sent - self.packets_received) / self.packets_sent if self.packets_sent > 0 else 0
-        print(f"Packet Loss: {packet_loss:.2%}")
-        avg_latency = self.total_latency / self.packets_received if self.packets_received > 0 else 0
-        print(f"Average Latency: {avg_latency:.2f}s")
-        if self.latencies:
-            print(f"Min Latency: {min(self.latencies):.2f}s")
-            print(f"Max Latency: {max(self.latencies):.2f}s")
-        print("--------------------------\n")
+# PMS5003 setup
+try:
+    pms5003 = PMS5003(
+        device='/dev/ttyAMA0', # Use '/dev/ttyS0' depending on raspberry pi config
+        baudrate=9600,
+        pin_enable=22,
+        pin_reset=27
+    )
+    pms5003_available = True
+except Exception as e:
+    pms5003_available = False
+    pms_error = e
 
+def get_pms5003_data():
+    if not pms5003_available:
+        return None
+    try:
+        data = pms5003.read()
+        return {
+            "pm1_0": data.pm_ug_per_m3(1.0),
+            "pm2_5": data.pm_ug_per_m3(2.5),
+            "pm10": data.pm_ug_per_m3(10)
+        }
+    except Exception as e:
+        return None
 
-def main():
-    """Sets up and runs the network simulation."""
-    env = simpy.Environment()
-    stats = SimulationStats()
+# DS18B20 setup
+try:
+    ds18b20_sensor = W1ThermSensor()
+    ds18b20_available = True
+except Exception as e:
+    ds18b20_available = False
+    ds18_error = e
 
-    # Create nodes
-    node_a = Node(env, "A", stats)
-    node_b = Node(env, "B", stats)
-    node_c = Node(env, "C", stats)
-    node_d = Node(env, "D", stats)
+def get_ds18b20_data():
+    if not ds18b20_available:
+        return None
+    try:
+        temperature = ds18b20_sensor.get_temperature()
+        return {
+            "temperature": temperature
+        }
+    except Exception as e:
+        return None
 
-    # Create links and connect nodes
-    link_ab = Link(env, node_a, node_b)
-    link_bc = Link(env, node_b, node_c)
-    link_ad = Link(env, node_a, node_d)
-    link_dc = Link(env, node_d, node_c)
-    node_a.add_link(link_ab, node_b)
-    node_b.add_link(link_ab, node_a)
-    node_b.add_link(link_bc, node_c)
-    node_c.add_link(link_bc, node_b)
-    node_a.add_link(link_ad, node_d)
-    node_d.add_link(link_ad, node_a)
-    node_d.add_link(link_dc, node_c)
-    node_c.add_link(link_dc, node_d)
+# Create tabs for dedicated sections
+tab1, tab2, tab3 = st.tabs(["BME280 (Environment)", "PMS5003 (Air Quality)", "DS18B20 (Temperature)"])
 
+with tab1:
+    st.header("BME280 Sensor")
+    if bme280_available:
+        bme_data = get_bme280_data()
+        if bme_data:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("Temperature", f"{bme_data['temperature']:.2f} °C")
+            with col2:
+                st.metric("Pressure", f"{bme_data['pressure']:.2f} hPa")
+            with col3:
+                st.metric("Humidity", f"{bme_data['humidity']:.2f} %")
+        else:
+            st.error("Error reading from BME280 sensor.")
+    else:
+        st.error(f"BME280 sensor not available on I2C bus. Error: {bme_error}")
 
-    # Add routes
-    node_a.add_route("C", "B") # Initial route
-    node_b.add_route("C", "C")
-    node_d.add_route("C", "C")
+with tab2:
+    st.header("PMS5003 Sensor")
+    if pms5003_available:
+        pms_data = get_pms5003_data()
+        if pms_data:
+            col1, col2, col3 = st.columns(3)
+            with col1:
+                st.metric("PM 1.0", f"{pms_data['pm1_0']} µg/m³")
+            with col2:
+                st.metric("PM 2.5", f"{pms_data['pm2_5']} µg/m³")
+            with col3:
+                st.metric("PM 10", f"{pms_data['pm10']} µg/m³")
+        else:
+            st.error("Error reading from PMS5003 sensor.")
+    else:
+        st.error(f"PMS5003 sensor not available on serial port. Error: {pms_error}")
 
-    # Simulation process
-    def traffic_generator(env, start_node, dest_node_name, interval=0.5):
-        """Generates packets with a given interval."""
-        packet_id = 0
-        while True:
-            yield env.timeout(random.expovariate(1.0 / interval))
-            packet_id += 1
-            packet = Packet(packet_id, start_node.name, dest_node_name, env.now)
-            stats.record_sent()
-            print(f"{env.now:.2f}: Generating packet {packet.id} at {start_node.name}")
-            start_node.send_packet(packet, start_node.routing_table[dest_node_name])
+with tab3:
+    st.header("DS18B20 Sensor")
+    if ds18b20_available:
+        ds18_data = get_ds18b20_data()
+        if ds18_data:
+            st.metric("Temperature", f"{ds18_data['temperature']:.2f} °C")
+        else:
+            st.error("Error reading from DS18B20 sensor.")
+    else:
+        st.error(f"DS18B20 sensor not available on 1-wire bus. Error: {ds18_error}")
 
-    env.process(traffic_generator(env, node_a, "C"))
-
-    def disruption(env, link, time):
-        """Causes a link to fail at a specific time."""
-        yield env.timeout(time)
-        link.fail()
-
-    def monitor_and_reconfigure(env, link_to_monitor, node_to_reconfigure):
-        """Monitors a link and reconfigures a node if the link fails."""
-        while True:
-            yield env.timeout(1) # Check every 1 second
-            if link_to_monitor.failed:
-                print(f"{env.now:.2f}: Monitor detected link failure. Reconfiguring route at {node_to_reconfigure.name}.")
-                node_to_reconfigure.add_route("C", "D") # Reroute through D
-                break # Stop monitoring after reconfiguration
-
-    env.process(disruption(env, link_bc, 2))
-    env.process(monitor_and_reconfigure(env, link_bc, node_a))
-
-    print("--- Network Simulation Starting ---")
-    env.run(until=5)
-    print("--- Network Simulation Finished ---")
-    stats.print_summary()
-
-if __name__ == "__main__":
-    main()

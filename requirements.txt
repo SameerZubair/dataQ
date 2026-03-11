@@ -1,1 +1,6 @@
-simpy
+streamlit
+smbus2
+bme280
+pyserial
+pms5003
+w1thermsensor
