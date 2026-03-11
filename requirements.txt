@@ -1,1 +1,4 @@
-simpy
+streamlit
+adafruit-circuitpython-bme280
+pms5003
+w1thermsensor

@@ -1,105 +1,51 @@
-import simpy
-import random
-from simulation import Node, Link, Packet
+import streamlit as st
+import time
+from sensors import get_bme280, get_pms5003, get_ds18b20
 
-class SimulationStats:
-    def __init__(self):
-        self.packets_sent = 0
-        self.packets_received = 0
-        self.total_latency = 0
-        self.latencies = []
+# Streamlit page configuration
+st.set_page_config(page_title="Sensor Dashboard", page_icon="🌡️", layout="wide")
 
-    def record_sent(self):
-        self.packets_sent += 1
+st.title("🌡️ Environmental Sensor Dashboard")
+st.markdown("Real-time readings from BME280, PMS5003, and DS18B20 sensors.")
 
-    def record_received(self, packet, now):
-        self.packets_received += 1
-        latency = now - packet.creation_time
-        self.total_latency += latency
-        self.latencies.append(latency)
-        print(f"{now:.2f}: Packet {packet.id} received at {packet.destination}. Path: {' -> '.join(packet.path)}. Latency: {latency:.2f}s")
+# Dedicated sections for each sensor
+st.header("BME280: Temperature, Humidity, Pressure")
+bme280_col1, bme280_col2, bme280_col3 = st.columns(3)
 
+st.header("PMS5003: Particulate Matter")
+pms_col1, pms_col2, pms_col3 = st.columns(3)
 
-    def print_summary(self):
-        print("\n--- Simulation Summary ---")
-        print(f"Packets Sent: {self.packets_sent}")
-        print(f"Packets Received: {self.packets_received}")
-        packet_loss = (self.packets_sent - self.packets_received) / self.packets_sent if self.packets_sent > 0 else 0
-        print(f"Packet Loss: {packet_loss:.2%}")
-        avg_latency = self.total_latency / self.packets_received if self.packets_received > 0 else 0
-        print(f"Average Latency: {avg_latency:.2f}s")
-        if self.latencies:
-            print(f"Min Latency: {min(self.latencies):.2f}s")
-            print(f"Max Latency: {max(self.latencies):.2f}s")
-        print("--------------------------\n")
+st.header("DS18B20: Probe Temperature")
+ds18b20_col1, = st.columns(1)
 
+# Fetch readings once per rerun
+try:
+    bme_data = get_bme280()
+    pms_data = get_pms5003()
+    ds_data = get_ds18b20()
 
-def main():
-    """Sets up and runs the network simulation."""
-    env = simpy.Environment()
-    stats = SimulationStats()
+    # Update BME280 metrics
+    bme280_col1.metric(label="Temperature", value=f"{bme_data['temperature']} °C")
+    bme280_col2.metric(label="Humidity", value=f"{bme_data['humidity']} %")
+    bme280_col3.metric(label="Pressure", value=f"{bme_data['pressure']} hPa")
 
-    # Create nodes
-    node_a = Node(env, "A", stats)
-    node_b = Node(env, "B", stats)
-    node_c = Node(env, "C", stats)
-    node_d = Node(env, "D", stats)
+    # Update PMS5003 metrics
+    pms_col1.metric(label="PM 1.0", value=f"{pms_data['pm1_0']} µg/m³")
+    pms_col2.metric(label="PM 2.5", value=f"{pms_data['pm2_5']} µg/m³")
+    pms_col3.metric(label="PM 10", value=f"{pms_data['pm10']} µg/m³")
 
-    # Create links and connect nodes
-    link_ab = Link(env, node_a, node_b)
-    link_bc = Link(env, node_b, node_c)
-    link_ad = Link(env, node_a, node_d)
-    link_dc = Link(env, node_d, node_c)
-    node_a.add_link(link_ab, node_b)
-    node_b.add_link(link_ab, node_a)
-    node_b.add_link(link_bc, node_c)
-    node_c.add_link(link_bc, node_b)
-    node_a.add_link(link_ad, node_d)
-    node_d.add_link(link_ad, node_a)
-    node_d.add_link(link_dc, node_c)
-    node_c.add_link(link_dc, node_d)
+    # Update DS18B20 metrics
+    ds18b20_col1.metric(label="Probe Temperature", value=f"{ds_data['temperature']} °C")
 
+except Exception as e:
+    st.error(f"An error occurred: {e}")
 
-    # Add routes
-    node_a.add_route("C", "B") # Initial route
-    node_b.add_route("C", "C")
-    node_d.add_route("C", "C")
+st.write("---")
+st.write("Auto-refreshing every 2 seconds...")
 
-    # Simulation process
-    def traffic_generator(env, start_node, dest_node_name, interval=0.5):
-        """Generates packets with a given interval."""
-        packet_id = 0
-        while True:
-            yield env.timeout(random.expovariate(1.0 / interval))
-            packet_id += 1
-            packet = Packet(packet_id, start_node.name, dest_node_name, env.now)
-            stats.record_sent()
-            print(f"{env.now:.2f}: Generating packet {packet.id} at {start_node.name}")
-            start_node.send_packet(packet, start_node.routing_table[dest_node_name])
+if st.button("Refresh Readings Now"):
+    st.rerun()
 
-    env.process(traffic_generator(env, node_a, "C"))
-
-    def disruption(env, link, time):
-        """Causes a link to fail at a specific time."""
-        yield env.timeout(time)
-        link.fail()
-
-    def monitor_and_reconfigure(env, link_to_monitor, node_to_reconfigure):
-        """Monitors a link and reconfigures a node if the link fails."""
-        while True:
-            yield env.timeout(1) # Check every 1 second
-            if link_to_monitor.failed:
-                print(f"{env.now:.2f}: Monitor detected link failure. Reconfiguring route at {node_to_reconfigure.name}.")
-                node_to_reconfigure.add_route("C", "D") # Reroute through D
-                break # Stop monitoring after reconfiguration
-
-    env.process(disruption(env, link_bc, 2))
-    env.process(monitor_and_reconfigure(env, link_bc, node_a))
-
-    print("--- Network Simulation Starting ---")
-    env.run(until=5)
-    print("--- Network Simulation Finished ---")
-    stats.print_summary()
-
-if __name__ == "__main__":
-    main()
+# Rerun the script automatically after 2 seconds
+time.sleep(2)
+st.rerun()
